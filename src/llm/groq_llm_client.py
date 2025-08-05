@@ -151,7 +151,7 @@ class GroqLLMClient:
                         messages=messages,
                         model=model_name,
                         temperature=0.0,  # Deterministic for consistency
-                        max_tokens=300,   # Sufficient for detailed answers
+                        max_tokens=150,   # Reduced from 300 for faster responses
                         top_p=1,
                         stop=None,
                         stream=False,

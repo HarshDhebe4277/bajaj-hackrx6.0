@@ -67,6 +67,8 @@ logs/
 # Test results
 test_results/
 *.json.backup
+partial_test_results_*.json
+api_queries.jsonl
 
 # API Keys and Secrets
 *.key

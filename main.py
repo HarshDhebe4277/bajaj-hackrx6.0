@@ -5,6 +5,8 @@ from typing import List, Dict, Any, Tuple
 import os
 import asyncio
 import time
+import signal
+from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
 from starlette.concurrency import run_in_threadpool
@@ -15,6 +17,7 @@ from src.utils.text_splitter import split_text_into_chunks
 from src.embeddings.embedding_model import EmbeddingModel
 from src.vector_db.faiss_manager import FAISSManager
 from src.llm.groq_llm_client import GroqLLMClient
+from src.cache.persistent_cache import persistent_cache
 
 # Load environment variables
 load_dotenv()
@@ -67,41 +70,57 @@ async def run_hackrx_submission(request: Request, payload: RunRequest):
     text_chunks: List[str] = []
     chunk_embeddings: List[List[float]] = []
 
-    # --- Step 1 & 2 & 3 (Document Processing with Caching) ---
-    # Check if the document has already been processed and is in cache
-    if document_url in document_cache:
-        print(f"Retrieving processed document from cache: {document_url}")
-        text_chunks, chunk_embeddings = document_cache[document_url]
+    # --- Step 1 & 2 & 3 (Document Processing with Persistent Caching) ---
+    # Check persistent cache first (much faster than in-memory cache)
+    cached_result = persistent_cache.load_document(document_url)
+    if cached_result:
+        text_chunks, chunk_embeddings, metadata = cached_result
+        print(f"🚀 Retrieved from persistent cache: {document_url}")
+        print(f"   - Chunks: {len(text_chunks)}")
+        print(f"   - Cached on: {metadata.get('cached_at', 'Unknown')}")
     else:
-        # If not in cache, proceed with full document processing
-        print(f"Processing new document: {document_url}")
-        # Step 1: Extract Text
-        document_text = await run_in_threadpool(extract_text_from_document, document_url)
-        if not document_text.strip():
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
-                                detail="Unable to extract text from document.")
+        # Check in-memory cache as fallback
+        if document_url in document_cache:
+            print(f"📋 Retrieving from in-memory cache: {document_url}")
+            text_chunks, chunk_embeddings = document_cache[document_url]
+        else:
+            # Full document processing (slowest path)
+            print(f"⏳ Processing new document (not cached): {document_url}")
+            # Step 1: Extract Text
+            document_text = await run_in_threadpool(extract_text_from_document, document_url)
+            if not document_text.strip():
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                    detail="Unable to extract text from document.")
+            
+            # Document size optimization: adjust processing based on document size
+            doc_length = len(document_text)
+            print(f"Document length: {doc_length:,} characters")
+            print(f"Processing entire document for maximum accuracy")
 
-        # Step 2: Chunking
-        # Increased CHUNK_SIZE for better context preservation
-        CHUNK_SIZE = 1500  # Increased from 1000
-        CHUNK_OVERLAP = 300 # Increased from 200
-        text_chunks = await run_in_threadpool(
-            split_text_into_chunks, document_text, chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP
-        )
-        print(f"Document split into {len(text_chunks)} chunks.")
+            # Step 2: Chunking
+            # Optimized for speed: larger chunks, less overlap
+            CHUNK_SIZE = 2000  # Increased from 1500 for better performance
+            CHUNK_OVERLAP = 150 # Reduced from 300 for faster processing
+            text_chunks = await run_in_threadpool(
+                split_text_into_chunks, document_text, chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP
+            )
+            print(f"Document split into {len(text_chunks)} chunks.")
 
-        # Step 3: Embeddings
-        print(f"Generating embeddings for {len(text_chunks)} chunks...")
-        chunk_embeddings = await run_in_threadpool(embedding_generator.get_embeddings, text_chunks)
-        if not chunk_embeddings:
-            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                                detail="Embedding generation failed.")
-        
-        print(f"Generated {len(chunk_embeddings)} embeddings, each with {len(chunk_embeddings[0]) if chunk_embeddings else 0} dimensions")
+            # Step 3: Embeddings
+            print(f"Generating embeddings for {len(text_chunks)} chunks...")
+            chunk_embeddings = await run_in_threadpool(embedding_generator.get_embeddings, text_chunks)
+            if not chunk_embeddings:
+                raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                                    detail="Embedding generation failed.")
+            
+            print(f"Generated {len(chunk_embeddings)} embeddings, each with {len(chunk_embeddings[0]) if chunk_embeddings else 0} dimensions")
 
-        # Store the processed document data in cache
-        document_cache[document_url] = (text_chunks, chunk_embeddings)
-        print(f"Document {document_url} processed and cached.")
+            # Store in both caches for future use
+            document_cache[document_url] = (text_chunks, chunk_embeddings)
+            
+            # Save to persistent cache for even faster future access
+            persistent_cache.save_document(document_url, text_chunks, chunk_embeddings)
+            print(f"✅ Document processed and cached: {document_url}")
 
     # --- Populate FAISS for current request ---
     # The FAISS index is a singleton and must be reset and re-populated for each request
@@ -111,7 +130,7 @@ async def run_hackrx_submission(request: Request, payload: RunRequest):
     print(f"FAISS index built with {faiss_manager._index.ntotal} chunks for this request.")
 
     # --- Step 4: Answer Questions ---
-    TOP_K_RETRIEVAL = 15 # Increased from 10 for better context
+    TOP_K_RETRIEVAL = 8 # Reduced from 15 for better performance
 
     llm_tasks = []
 
@@ -132,7 +151,12 @@ async def run_hackrx_submission(request: Request, payload: RunRequest):
         print(f"\nQuestion: {question}")
         query_embedding_single = all_query_embeddings[i]
 
-        search_results = await run_in_threadpool(faiss_manager.search, query_embedding_single, k=TOP_K_RETRIEVAL)
+        search_results = await run_in_threadpool(
+            faiss_manager.search, 
+            query_embedding_single, 
+            k=TOP_K_RETRIEVAL,
+            distance_threshold=1.5  # Filter out very dissimilar results
+        )
         retrieved_contexts = [r["text"] for r in search_results] if search_results else []
 
         # --- IMPORTANT: Log retrieved contexts for debugging ---

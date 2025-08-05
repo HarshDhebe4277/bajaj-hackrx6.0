@@ -25,7 +25,7 @@ class EmbeddingModel:
 
     def get_embeddings(self, texts: List[str]) -> List[List[float]]:
         """
-        Generates embeddings using SentenceTransformer.
+        Generates embeddings using SentenceTransformer with optimized batch processing.
         
         Args:
             texts: List of text strings to embed
@@ -37,19 +37,29 @@ class EmbeddingModel:
             return []
         
         try:
-            # Generate embeddings
-            embeddings = self.model.encode(
-                texts,
-                convert_to_tensor=False,  # Return as numpy arrays
-                normalize_embeddings=True,  # Normalize for better similarity computation
-                show_progress_bar=len(texts) > 10  # Show progress for large batches
-            )
+            # For large batches, process in smaller chunks for memory efficiency
+            batch_size = 32 if len(texts) > 100 else len(texts)
+            all_embeddings = []
             
-            # Convert numpy arrays to lists
-            if isinstance(embeddings, np.ndarray):
-                return embeddings.tolist()
-            else:
-                return [emb.tolist() if hasattr(emb, 'tolist') else list(emb) for emb in embeddings]
+            for i in range(0, len(texts), batch_size):
+                batch_texts = texts[i:i + batch_size]
+                
+                # Generate embeddings for this batch
+                embeddings = self.model.encode(
+                    batch_texts,
+                    convert_to_tensor=False,  # Return as numpy arrays
+                    normalize_embeddings=True,  # Normalize for better similarity computation
+                    show_progress_bar=False,  # Disable progress bar for speed
+                    batch_size=16  # Smaller internal batch size for stability
+                )
+                
+                # Convert numpy arrays to lists
+                if isinstance(embeddings, np.ndarray):
+                    all_embeddings.extend(embeddings.tolist())
+                else:
+                    all_embeddings.extend([emb.tolist() if hasattr(emb, 'tolist') else list(emb) for emb in embeddings])
+            
+            return all_embeddings
                 
         except Exception as e:
             print(f"Error generating embeddings with SentenceTransformer: {e}")
